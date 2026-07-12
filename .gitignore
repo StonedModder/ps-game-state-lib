@@ -1,0 +1,19 @@
+# build products
+*.o
+*.a
+*.elf
+
+# keep packaged release payloads
+!dist/*.elf
+!dist/SHA256SUMS.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
