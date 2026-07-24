@@ -31,7 +31,7 @@ STATE_NAMES = {
 CONF_NAMES = {0: "low", 1: "medium", 2: "high"}
 
 # Must match include/fg_state.h struct fg_state_response.
-FMT = "<IIIIiQIIIIiIII16s64s32s96s32s160s256s"
+FMT = "<IIIIiQIIIIiIII16s64s32s96s32s160s256s128s"
 SIZE = struct.calcsize(FMT)
 
 
@@ -59,6 +59,7 @@ class State:
     lifecycle: str
     reason: str
     last_line: str
+    titlename: str
     t: float
 
 
@@ -90,7 +91,7 @@ def query(host: str, port: int = DEFAULT_PORT, timeout: float = 4.0) -> State:
         version, classification, confidence, pid, proc_state, runtime_us,
         pctcpu, slptime, game_appid, controller_focus, msgbuf_rc, msgbuf_size,
         msgbuf_scanned, fw_version, titleid, contentid, comm, focus_to,
-        lifecycle, reason, last_line,
+        lifecycle, reason, last_line, titlename,
     ) = struct.unpack(FMT, data)
 
     return State(
@@ -116,6 +117,7 @@ def query(host: str, port: int = DEFAULT_PORT, timeout: float = 4.0) -> State:
         lifecycle=_cstr(lifecycle),
         reason=_cstr(reason),
         last_line=_cstr(last_line),
+        titlename=_cstr(titlename),
         t=time.time(),
     )
 
@@ -160,9 +162,10 @@ def run_gui(args: argparse.Namespace) -> int:
 
     vars_: dict[str, tk.StringVar] = {}
     fields = [
-        "state", "confidence", "titleid", "pid", "comm", "controller_focus",
-        "game_appid", "focus_to", "lifecycle", "proc_state", "runtime_us",
-        "msgbuf_rc", "msgbuf_size", "fw_version", "reason", "last_line",
+        "state", "confidence", "titlename", "titleid", "pid", "comm",
+        "controller_focus", "game_appid", "focus_to", "lifecycle", "proc_state",
+        "runtime_us", "msgbuf_rc", "msgbuf_size", "fw_version", "reason",
+        "last_line",
     ]
 
     body = ttk.Frame(top)

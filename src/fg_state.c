@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ps5/kernel.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,10 +12,40 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef CTL_KERN
 #error "sys/sysctl.h did not provide CTL_KERN"
 #endif
+
+#ifndef SSTOP
+#define SSTOP 4 /* FreeBSD proc state: process stopped */
+#endif
+
+/*
+ * Active-vs-suspended detection.
+ *
+ * On retail firmware the SceShellCore / LNC lifecycle prints that this code
+ * scans for in kern.msgbuf ("SetControllerFocus", "VideoOut: shared",
+ * "OnFocusActiveSceneChanged", ...) are not emitted to the kernel message
+ * buffer, so the msgbuf path yields no decisive evidence and every query
+ * collapses to LOADED_UNKNOWN. The reliable, always-available signal is the
+ * eboot process's accumulated CPU time (kinfo_proc.ki_runtime): a foreground
+ * title advances it continuously, a backgrounded/suspended title has all of
+ * its threads stopped so it stays frozen. We sample ki_runtime across a short
+ * window and classify on the delta, keeping the msgbuf path as a
+ * higher-confidence override when it does happen to fire.
+ */
+#define FG_ACTIVITY_WINDOW_US 300000u /* min sampling window */
+#define FG_ACTIVITY_CPU_MIN_US 4000u  /* >~1.3% of one core over the window */
+
+struct activity {
+    int have;                /* both samples succeeded */
+    uint64_t cpu_delta_us;   /* eboot CPU time accrued over the window */
+    uint64_t elapsed_us;     /* measured wall time of the window */
+    int stat_b;              /* proc state at the second sample */
+};
 
 struct proc_offsets {
     uint32_t titleid;
@@ -190,6 +221,263 @@ static int find_eboot(struct fg_state_response *out)
     return 1;
 }
 
+/*
+ * Human-readable title name.
+ *
+ * PS5 stores the localized display name in sce_sys/param.json (not param.sfo)
+ * under localizedParameters.<lang>.titleName. We read it straight from the
+ * console so callers never need an external PPSA->name lookup. Preference
+ * order: the app's defaultLanguage, then en-US, then the first titleName found.
+ */
+
+/* Decode a JSON string starting at the opening quote into out (NUL-terminated).
+ * Returns 0 on success. Handles the common escapes plus BMP \uXXXX. */
+static int json_decode_string(const char *p, char *out, size_t outsz)
+{
+    size_t o = 0;
+    if (!p || *p != '"' || outsz == 0)
+        return -1;
+    p++;
+    while (*p && *p != '"' && o + 1 < outsz) {
+        if (*p != '\\') {
+            out[o++] = *p++;
+            continue;
+        }
+        p++;
+        switch (*p) {
+        case '\0': out[o] = '\0'; return -1;
+        case 'n': out[o++] = '\n'; break;
+        case 't': out[o++] = '\t'; break;
+        case 'r': out[o++] = '\r'; break;
+        case 'b': out[o++] = '\b'; break;
+        case 'f': out[o++] = '\f'; break;
+        case '/': out[o++] = '/'; break;
+        case '\\': out[o++] = '\\'; break;
+        case '"': out[o++] = '"'; break;
+        case 'u': {
+            unsigned int cp = 0;
+            int ok = 1;
+            for (int i = 0; i < 4; i++) {
+                char h = p[1 + i];
+                cp <<= 4;
+                if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                else { ok = 0; break; }
+            }
+            if (!ok) { out[o++] = 'u'; break; }
+            p += 4;
+            if (cp < 0x80) {
+                if (o + 1 < outsz) out[o++] = (char)cp;
+            } else if (cp < 0x800) {
+                if (o + 2 < outsz) {
+                    out[o++] = (char)(0xC0 | (cp >> 6));
+                    out[o++] = (char)(0x80 | (cp & 0x3F));
+                }
+            } else {
+                if (o + 3 < outsz) {
+                    out[o++] = (char)(0xE0 | (cp >> 12));
+                    out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[o++] = (char)(0x80 | (cp & 0x3F));
+                }
+            }
+            break;
+        }
+        default: out[o++] = *p; break;
+        }
+        p++;
+    }
+    out[o] = '\0';
+    return o > 0 ? 0 : -1;
+}
+
+static const char *skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    return p;
+}
+
+/* Extract the string value of a top-level-ish "key":"value" pair. */
+static int json_value_for_key(const char *buf, const char *key, char *out, size_t outsz)
+{
+    char needle[64];
+    const char *k, *c;
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    k = strstr(buf, needle);
+    if (!k)
+        return -1;
+    c = skip_ws(k + strlen(needle));
+    if (*c != ':')
+        return -1;
+    c = skip_ws(c + 1);
+    return json_decode_string(c, out, outsz);
+}
+
+/* Find localizedParameters.<lang>.titleName (lang object matched as "<lang>":{). */
+static int json_lang_title(const char *buf, const char *lang, char *out, size_t outsz)
+{
+    char needle[16];
+    const char *k;
+    snprintf(needle, sizeof(needle), "\"%s\"", lang);
+    for (k = strstr(buf, needle); k; k = strstr(k + 1, needle)) {
+        const char *c = skip_ws(k + strlen(needle));
+        if (*c != ':')
+            continue;
+        c = skip_ws(c + 1);
+        if (*c != '{')
+            continue; /* value key like defaultLanguage, not a locale object */
+        const char *tn = strstr(c, "\"titleName\"");
+        if (!tn)
+            continue;
+        tn = skip_ws(tn + strlen("\"titleName\""));
+        if (*tn != ':')
+            continue;
+        tn = skip_ws(tn + 1);
+        if (json_decode_string(tn, out, outsz) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+static int read_param_json(const char *titleid, char *buf, size_t bufsz)
+{
+    static const char *fmts[] = {
+        "/system_ex/app/%s/sce_sys/param.json",
+        "/user/app/%s/sce_sys/param.json",
+        "/mnt/sandbox/pfsmnt/%s-app0/sce_sys/param.json",
+    };
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        char path[256];
+        int fd;
+        ssize_t n;
+        snprintf(path, sizeof(path), fmts[i], titleid);
+        fd = open(path, O_RDONLY);
+        if (fd < 0)
+            continue;
+        n = read(fd, buf, bufsz - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void read_title_name(const char *titleid, char *out, size_t outsz)
+{
+    char *buf;
+    char lang[16];
+
+    if (!out || outsz == 0)
+        return;
+    out[0] = '\0';
+    if (!titleid || !titleid[0])
+        return;
+    buf = malloc(0x10000);
+    if (!buf)
+        return;
+    if (read_param_json(titleid, buf, 0x10000) == 0) {
+        lang[0] = '\0';
+        if (json_value_for_key(buf, "defaultLanguage", lang, sizeof(lang)) == 0
+            && lang[0] && json_lang_title(buf, lang, out, outsz) == 0) {
+            /* got default-language title */
+        } else if (json_lang_title(buf, "en-US", out, outsz) == 0) {
+            /* got English title */
+        } else {
+            json_value_for_key(buf, "titleName", out, outsz); /* first available */
+        }
+    }
+    free(buf);
+}
+
+static uint64_t monotonic_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+/* Read just ki_runtime (us) and ki_stat for a single pid. Returns 0 on ok. */
+static int read_proc_runtime(int pid, uint64_t *runtime_us, int *stat)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    size_t sz = 0;
+    uint8_t *buf;
+    struct kinfo_proc *ki;
+    int rc = -1;
+
+    if (pid <= 0)
+        return -1;
+    /*
+     * Size first, then allocate. The kernel's kinfo_proc (ki_structsize) can
+     * be larger than the SDK's sizeof(struct kinfo_proc); a fixed-size buffer
+     * would get ENOMEM. This mirrors find_eboot()'s dynamic sizing. The
+     * leading fields (ki_pid/ki_stat/ki_runtime) sit at stable offsets, so
+     * reading them through the SDK struct is safe regardless of trailing size.
+     */
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz < sizeof(*ki))
+        return -1;
+    buf = malloc(sz);
+    if (!buf)
+        return -1;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && sz >= sizeof(*ki)) {
+        ki = (struct kinfo_proc *)buf;
+        if (ki->ki_pid == pid) {
+            if (runtime_us)
+                *runtime_us = ki->ki_runtime;
+            if (stat)
+                *stat = ki->ki_stat;
+            rc = 0;
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+/*
+ * Measure how much CPU the eboot process accrues over a short window.
+ * runtime_a is the first sample (already taken by find_eboot); t_a_us is the
+ * monotonic timestamp captured just after that sample.
+ */
+static void sample_activity(int pid, uint64_t runtime_a, uint64_t t_a_us,
+                            struct activity *act)
+{
+    uint64_t now, runtime_b = 0;
+    int stat_b = -1;
+
+    memset(act, 0, sizeof(*act));
+    act->stat_b = -1;
+    if (pid <= 0)
+        return;
+
+    /*
+     * Ensure at least FG_ACTIVITY_WINDOW_US elapsed since the first sample.
+     * The msgbuf read already consumed some of it; sleep the remainder (or the
+     * whole window if we have no usable monotonic clock). The classification
+     * does NOT depend on the clock working - only on the runtime delta.
+     */
+    now = monotonic_us();
+    if (t_a_us != 0 && now >= t_a_us && now - t_a_us < FG_ACTIVITY_WINDOW_US)
+        usleep((useconds_t)(FG_ACTIVITY_WINDOW_US - (now - t_a_us)));
+    else if (t_a_us == 0 || now < t_a_us)
+        usleep(FG_ACTIVITY_WINDOW_US);
+
+    if (read_proc_runtime(pid, &runtime_b, &stat_b) != 0)
+        return;
+
+    now = monotonic_us();
+    if (t_a_us != 0 && now > t_a_us)
+        act->elapsed_us = now - t_a_us;
+    else
+        act->elapsed_us = FG_ACTIVITY_WINDOW_US; /* nominal, clock unavailable */
+    act->cpu_delta_us = runtime_b > runtime_a ? runtime_b - runtime_a : 0;
+    act->stat_b = stat_b;
+    act->have = 1;
+}
+
 static int read_msgbuf(char **out_buf, size_t *out_len)
 {
     size_t sz = 0;
@@ -361,7 +649,8 @@ static int scene_contains(const char *scene, const char *needle)
     return scene && scene[0] && strstr(scene, needle) != NULL;
 }
 
-static void classify(struct fg_state_response *out, const struct parsed_log *pl)
+static void classify(struct fg_state_response *out, const struct parsed_log *pl,
+                     const struct activity *act)
 {
     out->game_appid = pl->game_appid;
     out->controller_focus = pl->controller_focus;
@@ -395,6 +684,36 @@ static void classify(struct fg_state_response *out, const struct parsed_log *pl)
         return;
     }
 
+    /*
+     * CPU-runtime signal. Decisive on firmwares where the Shell/LNC prints
+     * above never reach kern.msgbuf: a foreground title keeps accruing CPU
+     * time, a backgrounded/suspended one is frozen with all threads stopped.
+     */
+    if (act && act->have && act->elapsed_us > 0) {
+        int stopped = (act->stat_b == SSTOP);
+        if (act->cpu_delta_us >= FG_ACTIVITY_CPU_MIN_US && !stopped) {
+            out->classification = FG_STATE_CLASS_ACTIVE_RUNNING;
+            out->confidence = 2;
+            snprintf(out->reason, sizeof(out->reason),
+                     "title %s accrued %llu us CPU over %llu us (foreground/running)",
+                     out->titleid[0] ? out->titleid : "<unknown>",
+                     (unsigned long long)act->cpu_delta_us,
+                     (unsigned long long)act->elapsed_us);
+            return;
+        }
+        if (act->cpu_delta_us < FG_ACTIVITY_CPU_MIN_US || stopped) {
+            out->classification = FG_STATE_CLASS_SUSPENDED_OR_HOME;
+            out->confidence = 2;
+            snprintf(out->reason, sizeof(out->reason),
+                     "title %s accrued only %llu us CPU over %llu us%s (suspended/backgrounded)",
+                     out->titleid[0] ? out->titleid : "<unknown>",
+                     (unsigned long long)act->cpu_delta_us,
+                     (unsigned long long)act->elapsed_us,
+                     stopped ? ", process stopped" : "");
+            return;
+        }
+    }
+
     if (scene_contains(pl->focus_to, "NPXS40002") || scene_contains(pl->focus_to, "NPXS40003")
         || scene_contains(pl->focus_to, "ReactModalScene") || scene_contains(pl->focus_to, "FocusCapture")) {
         out->classification = FG_STATE_CLASS_SUSPENDED_OR_HOME;
@@ -415,7 +734,7 @@ static void classify(struct fg_state_response *out, const struct parsed_log *pl)
     out->classification = FG_STATE_CLASS_LOADED_UNKNOWN;
     out->confidence = 0;
     zcopy(out->reason, sizeof(out->reason),
-          out->msgbuf_rc == 0 ? "title loaded but msgbuf has no decisive focus event" : "title loaded but kern.msgbuf read failed");
+          "title loaded but neither CPU-runtime sampling nor msgbuf gave decisive evidence");
 }
 
 int fg_state_query(struct fg_state_response *out)
@@ -423,6 +742,8 @@ int fg_state_query(struct fg_state_response *out)
     char *msg = NULL;
     size_t msg_len = 0;
     struct parsed_log pl;
+    struct activity act;
+    uint64_t runtime_a = 0, t_a_us = 0;
     int eboot_rc;
 
     if (!out)
@@ -441,6 +762,15 @@ int fg_state_query(struct fg_state_response *out)
         return eboot_rc;
     }
 
+    /* First CPU-time sample, taken as close as possible to the proc scan. */
+    runtime_a = out->runtime_us;
+    t_a_us = monotonic_us();
+
+    /* Resolve the human-readable title name from the console (no external
+     * lookup). Reads a file, which also usefully widens the sampling window. */
+    if (out->pid != 0)
+        read_title_name(out->titleid, out->titlename, sizeof(out->titlename));
+
     out->msgbuf_rc = read_msgbuf(&msg, &msg_len);
     out->msgbuf_size = (uint32_t)(msg_len > 0xffffffffu ? 0xffffffffu : msg_len);
     if (out->msgbuf_rc == 0 && msg) {
@@ -451,7 +781,13 @@ int fg_state_query(struct fg_state_response *out)
         memset(&pl, 0, sizeof(pl));
     }
 
-    classify(out, &pl);
+    /* Second sample closes the window (only when a title is actually loaded). */
+    memset(&act, 0, sizeof(act));
+    act.stat_b = -1;
+    if (out->pid != 0)
+        sample_activity((int)out->pid, runtime_a, t_a_us, &act);
+
+    classify(out, &pl, &act);
     return 0;
 }
 

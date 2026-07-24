@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define FG_STATE_MAGIC 0x46534731u /* FSG1 */
-#define FG_STATE_VERSION 1u
+#define FG_STATE_VERSION 2u
 #define FG_STATE_DEFAULT_PORT 9877u
 #define FG_STATE_CMD_QUERY 1u
 #define FG_STATE_STATUS_OK 0u
@@ -45,6 +45,7 @@ struct fg_state_response {
     char lifecycle[32];
     char reason[160];
     char last_line[256];
+    char titlename[128]; /* human-readable game name from sce_sys/param.json */
 } __attribute__((packed));
 
 #define FG_STATE_RESPONSE_SIZE ((uint32_t)sizeof(struct fg_state_response))
